@@ -1,0 +1,34 @@
+# Python bytecode and cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+venv/
+
+# IDE
+.idea/
+
+# Version control
+.git/
+
+# Testing
+.pytest_cache/
+tests/
+requirements-dev.txt
+
+# Temporary files
+temp/
+
+# Documentation and metadata
+README.md
+CHANGELOG.md
+AGENTS.md
+
+# Environment examples
+.env.example
+
+# Docker files (prevent recursive copy)
+.dockerignore
+Containerfile
