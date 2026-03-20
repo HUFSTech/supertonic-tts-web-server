@@ -221,3 +221,149 @@ async def test_clean_skips_directories(app_client):
     assert nested_dir.exists()
     assert nested_file.exists()
     assert not (tmp_path / "root.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_list_files_requires_auth(app_client):
+    """
+    Unauthenticated list requests should be rejected with HTTP 401.
+    """
+    client, *_ = app_client
+    response = await client.get("/files")
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_list_files_returns_directory_entries(app_client):
+    """
+    List should return the names from the temp directory.
+    """
+    client, _, _, tmp_path = app_client
+    (tmp_path / "one.wav").write_bytes(b"1")
+    (tmp_path / "two.tmp").write_text("2")
+
+    response = await client.get("/files", auth=("admin", "admin"))
+    assert response.status_code == 200
+    assert sorted(response.json()) == sorted(["one.wav", "two.tmp"])
+
+
+@pytest.mark.asyncio
+async def test_file_lock_returns_429_while_held(app_client):
+    """
+    File-management endpoints should return HTTP 429 while the shared file lock is held.
+    """
+    client, *_ = app_client
+    await main.app.state.file_lock.acquire()
+
+    try:
+        response = await client.get("/files", auth=("admin", "admin"))
+    finally:
+        main.app.state.file_lock.release()
+
+    assert response.status_code == 429
+    assert response.json() == {"detail": "File system is currently busy"}
+
+
+@pytest.mark.asyncio
+async def test_file_lock_allows_request_if_released_before_timeout(app_client):
+    """
+    Waiting file-management requests should succeed if the lock is released before timeout.
+    """
+    client, _, _, tmp_path = app_client
+    (tmp_path / "one.wav").write_bytes(b"1")
+
+    await main.app.state.file_lock.acquire()
+    request_task = asyncio.create_task(client.get("/files", auth=("admin", "admin")))
+
+    await asyncio.sleep(0.02)
+    main.app.state.file_lock.release()
+
+    response = await request_task
+    assert response.status_code == 200
+    assert response.json() == ["one.wav"]
+
+
+@pytest.mark.asyncio
+async def test_download_file_requires_auth(app_client):
+    """
+    Unauthenticated download requests should be rejected with HTTP 401.
+    """
+    client, *_ = app_client
+    response = await client.get("/file/one.wav")
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_download_file_success(app_client):
+    """
+    Download should return the file contents and audio/wav content type.
+    """
+    client, _, _, tmp_path = app_client
+    payload = b"RIFF....data"
+    (tmp_path / "clip.wav").write_bytes(payload)
+
+    response = await client.get("/file/clip.wav", auth=("admin", "admin"))
+    assert response.status_code == 200
+    assert response.headers.get("content-type") == "audio/wav"
+    assert response.content == payload
+
+
+@pytest.mark.asyncio
+async def test_download_file_missing_returns_404(app_client):
+    """
+    Downloading a missing file should return HTTP 404.
+    """
+    client, *_ = app_client
+    response = await client.get("/file/missing.wav", auth=("admin", "admin"))
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_file_requires_auth(app_client):
+    """
+    Unauthenticated delete requests should be rejected with HTTP 401.
+    """
+    client, *_ = app_client
+    response = await client.delete("/file/one.wav")
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_delete_file_removes_target(app_client):
+    """
+    Delete should remove the file and return HTTP 204.
+    """
+    client, _, _, tmp_path = app_client
+    target = tmp_path / "remove.wav"
+    target.write_bytes(b"data")
+
+    response = await client.delete("/file/remove.wav", auth=("admin", "admin"))
+    assert response.status_code == 204
+    assert not target.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_file_missing_returns_204(app_client):
+    """
+    Delete should be idempotent for missing files.
+    """
+    client, *_ = app_client
+    response = await client.delete("/file/missing.wav", auth=("admin", "admin"))
+    assert response.status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_delete_file_failure_returns_500(app_client, monkeypatch):
+    """
+    If deletion fails, the endpoint should return HTTP 500.
+    """
+    client, _, _, tmp_path = app_client
+    target = tmp_path / "locked.wav"
+    target.write_bytes(b"data")
+
+    def _raise_unlink(self):
+        raise OSError("fail unlink")
+
+    monkeypatch.setattr(Path, "unlink", _raise_unlink)
+    response = await client.delete("/file/locked.wav", auth=("admin", "admin"))
+    assert response.status_code == 500

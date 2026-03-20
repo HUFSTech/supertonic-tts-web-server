@@ -1,16 +1,20 @@
+import fastapi
 from fastapi import HTTPException, status, APIRouter, Request
 from fastapi.params import Depends
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, JSONResponse
 
 from src.schemas import TTSRequest
-from src.core import text_to_speach
+from src.core import text_to_speach, file_access_lock
 from src.core.security import validate_credentials
+from loguru import logger
 
 from pathlib import Path
+from typing import Annotated
 import asyncio
 import os
 
 essence = APIRouter()
+
 
 @essence.post(
     "/synthesize",
@@ -46,25 +50,41 @@ async def synthesize(
     try:
         await asyncio.wait_for(app.state.sem.acquire(), timeout=app.state.acquire_timeout_seconds)
     except asyncio.TimeoutError:
+        logger.warning("Semaphore timeout")
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many requests")
 
     try:
-        path = await asyncio.to_thread(text_to_speach, request, app.state.tts, app.state.temp_dir)
+        logger.info(f"Succeeded to synthesize.")
+        path = await asyncio.to_thread(text_to_speach, request, app.state.tts, app.state.temp_dir, app.state.character_substitution)
         return FileResponse(path, media_type="audio/wav")
     finally:
         app.state.sem.release()
 
 
+@essence.delete("/files",
+                summary="Clean temporary TTS files. Same as DELETE /clean",
+                status_code=204,
+                response_description="Status code 204 indicates successful cleanup",
+                responses={
+                    204: {"description": "Successfully cleaned up temporary files"},
+                    401: {"description": "Authentication failed - incorrect username or password"},
+                    429: {"description": "File system is currently busy"},
+                },
+                tags=["Management"],
+                dependencies=[Depends(validate_credentials), Depends(file_access_lock)]
+                )
 @essence.delete("/clean",
-    summary="Clean temporary TTS files",
-    response_description="Status code 204 indicates successful cleanup",
-    responses={
-        204: {"description": "Successfully cleaned up temporary files"},
-        401: {"description": "Authentication failed - incorrect username or password"},
-    },
-    tags=["Management"],
-    dependencies=[Depends(validate_credentials)],
-)
+                summary="Clean temporary TTS files. Same as DELETE /files",
+                status_code=204,
+                response_description="Status code 204 indicates successful cleanup",
+                responses={
+                    204: {"description": "Successfully cleaned up temporary files"},
+                    401: {"description": "Authentication failed - incorrect username or password"},
+                    429: {"description": "File system is currently busy"},
+                },
+                tags=["Management"],
+                dependencies=[Depends(validate_credentials), Depends(file_access_lock)],
+                )
 async def clean(fastapi_request: Request) -> Response:
     """
     # Clean temporary files
@@ -73,6 +93,7 @@ async def clean(fastapi_request: Request) -> Response:
 
     * Requires HTTP Basic authentication.
     """
+    logger.info(f"Cleaning requested.")
     app = fastapi_request.app
 
     temp_path = Path(app.state.temp_dir)
@@ -87,9 +108,95 @@ async def clean(fastapi_request: Request) -> Response:
             if item.is_file() or item.is_symlink():
                 item.unlink()
             else:
-                print(f"Failed to delete {item}: Not a regular file")
+                logger.warning(f"Failed to delete {item}: Not a regular file")
         except Exception as e:
-            # TODO: using log
-            print(f"Failed to delete {item}: {e}")
+            logger.error(f"Failed to delete {item}: {e}")
 
+    return Response(status_code=204)
+
+
+@essence.get("/file/{file_name}",
+             summary="Download a specific file",
+             status_code=200,
+             responses={
+                 200: {"description": "File successfully downloaded"},
+                 401: {"description": "Authentication failed - incorrect username or password"},
+                 404: {"description": "File not found"},
+                 429: {"description": "File system is currently busy"},
+             },
+             tags=["Management"],
+             dependencies=[Depends(validate_credentials), Depends(file_access_lock)],
+             )
+async def download_file(file_name: Annotated[str, fastapi.Path()], fastapi_request: Request) -> FileResponse:
+    """
+    # Download a specific file
+
+    Downloads a specific file from the temporary directory. The file name must be specified in the path parameter.
+
+    * Requires HTTP Basic authentication.
+    """
+    app = fastapi_request.app
+    target = Path.joinpath(Path(app.state.temp_dir), file_name)
+    if not target.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"File {file_name} not found")
+    return FileResponse(target, media_type="audio/wav")
+
+
+@essence.get("/files",
+             summary="List all files in the temporary directory",
+             status_code=200,
+             responses={
+                 200: {"description": "List of files successfully retrieved"},
+                 401: {"description": "Authentication failed - incorrect username or password"},
+                 429: {"description": "File system is currently busy"},
+                 500: {"description": "Failed to list files"},
+             },
+             tags=["Management"],
+             dependencies=[Depends(validate_credentials), Depends(file_access_lock)],
+             )
+async def list_files(fastapi_request: Request) -> JSONResponse:
+    """
+    # List all files
+
+    Lists all files in the temporary directory. This endpoint is useful for downloading/deleting specific files using the /file endpoint.
+
+    * Requires HTTP Basic authentication.
+    """
+    app = fastapi_request.app
+    try:
+        list_of_files = os.listdir(app.state.temp_dir)
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to list files: {e}")
+    return JSONResponse(list_of_files)
+
+
+@essence.delete("/file/{file_name}",
+                summary="Delete a specific file",
+                status_code=204,
+                responses={
+                    204: {"description": "File successfully deleted"},
+                    401: {"description": "Authentication failed - incorrect username or password"},
+                    429: {"description": "File system is currently busy"},
+                    500: {"description": "Failed to delete file"},
+                },
+                tags=["Management"],
+                dependencies=[Depends(validate_credentials), Depends(file_access_lock)],
+                )
+async def delete_file(file_name: Annotated[str, fastapi.Path()], fastapi_request: Request) -> Response:
+    """
+    # Delete a specific file
+
+    Deletes a specific file from the temporary directory. The file name must be specified in the path parameter.
+
+    * Requires HTTP Basic authentication.
+    """
+    app = fastapi_request.app
+    target = Path.joinpath(Path(app.state.temp_dir), file_name)
+    try:
+        if target.exists() and (target.is_file() or target.is_symlink()):
+            target.unlink()
+            logger.info(f"Deleted {target}")
+    except Exception as e:
+        logger.error(f"Failed to delete {target}: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to delete file")
     return Response(status_code=204)
