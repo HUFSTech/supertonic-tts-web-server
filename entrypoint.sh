@@ -16,6 +16,12 @@ if [ "${1:-}" != "" ] && [ "$1" != "gunicorn" ]; then
   exec "$@"
 fi
 
+python - <<'PY'
+from supertonic import TTS
+TTS(auto_download=True)
+print("supertonic model prepared")
+PY
+
 # Default: run gunicorn
 # You can inject your extra options to GUNICORN_EXTRA_ARGS
 exec gunicorn src.main:app \
